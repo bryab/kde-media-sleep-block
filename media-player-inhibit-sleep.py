@@ -5,12 +5,15 @@ import dbus.service
 from dbus.mainloop.glib import DBusGMainLoop
 from gi.repository import GLib
 
+GRACE_PERIOD = 10 # Seconds to wait after media stops before suspending, to prevent suspending while media player is changing tracks
+
 class MediaMonitor:
     def __init__(self, logger=logging.getLogger(__name__)):
         self.logger = logger
 
         self.cookie = None
         self.playing_players = set()
+        self.grace_timeout_id = None
 
         self.bus = dbus.SessionBus()
         bus_obj = self.bus.get_object('org.freedesktop.DBus', '/org/freedesktop/DBus')
@@ -29,6 +32,7 @@ class MediaMonitor:
             loop.run()
         except Exception as e:
             self.logger.error(f"Error in main loop: {str(e)}")
+            self._cancel_suspend_grace_timer()
             if self.cookie:
                 self._allow_suspend()
 
@@ -118,11 +122,13 @@ class MediaMonitor:
         if self.playing_players:
             self._prevent_suspend()
         else:
-            self._allow_suspend()
+            self._start_suspend_grace_timer()
 
     def _prevent_suspend(self):
         if self.cookie:
             self._allow_suspend()
+
+        self._cancel_suspend_grace_timer()
 
         player_names = ', '.join(self._player_names())
         message = f'{player_names} is currently playing'
@@ -141,6 +147,24 @@ class MediaMonitor:
         uninhibit = screensaver.get_dbus_method('UnInhibit', 'org.freedesktop.ScreenSaver')
         uninhibit(self.cookie)
         self.cookie = None
+
+    def _start_suspend_grace_timer(self):
+        if self.grace_timeout_id is not None:
+            return  # timer already running
+        self.logger.info("Starting grace timer for %d seconds", GRACE_PERIOD)
+        self.grace_timeout_id = GLib.timeout_add_seconds(GRACE_PERIOD, self._grace_timeout)
+
+    def _cancel_suspend_grace_timer(self):
+        if self.grace_timeout_id is not None:
+            GLib.source_remove(self.grace_timeout_id)
+            self.grace_timeout_id = None
+            self.logger.debug("Cancelled grace timer")
+
+    def _grace_timeout(self):
+        self.logger.info("Grace period expired, allowing suspend")
+        self.grace_timeout_id = None
+        self._allow_suspend()
+        return False  # don't repeat
 
 if __name__ == '__main__':
     logging.basicConfig(
